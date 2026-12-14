@@ -6,7 +6,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("TGBRIDGE_CONFIG", ROOT / "config.json"))
@@ -28,6 +28,10 @@ DEFAULTS = {
     "home_model": "",               # empty = your default model
     "home_timeout_minutes": 120,
     "claude_path": "",              # filled by `cli.py install`
+    # where `@project` can start a headless session (cli.py home on fills these):
+    #   {"kind": "win", "path": "C:/Users/me/projects"}, {"kind": "wsl", "distro": "Debian", "path": "/home/me/projects"}
+    "project_roots": [],
+    "headless_max_parallel": 3,
 }
 
 
@@ -50,13 +54,39 @@ def _norm(p):
     return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
 
 
+def is_wsl_path(p):
+    p = str(p)
+    return p.startswith("/") or p.lower().startswith(("\\\\wsl.localhost\\", "\\\\wsl$\\"))
+
+
+def win_project_exists(cfg, name):
+    return any(r.get("kind") == "win" and (Path(r["path"]) / name).is_dir() for r in cfg.get("project_roots", []))
+
+
 def session_name(cwd=None, project_dir=None):
-    """Session key shown in Telegram: the project folder name ('home' for the home dir)."""
-    base = project_dir or os.environ.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
-    home = load_config().get("home_dir")
+    """Session key shown in Telegram: the project folder name ('home' for the home dir).
+
+    A WSL project whose name is also a Windows project gets a '-wsl' suffix (pool vs pool-wsl).
+    """
+    base = str(project_dir or os.environ.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd())
+    cfg = load_config()
+    if is_wsl_path(base):
+        name = PurePosixPath(base.replace("\\", "/")).name or "wsl"
+        return f"{name}-wsl" if win_project_exists(cfg, name) else name
+    home = cfg.get("home_dir")
     if home and _norm(base) == _norm(home):
         return "home"
     return Path(base).name or "claude"
+
+
+def wsl_pid_alive(distro, pid):
+    """Is Linux process `pid` alive in WSL `distro`? (unknown -> True, so we never drop a live session)"""
+    try:
+        r = subprocess.run(["wsl.exe", "-d", distro, "-e", "test", "-d", f"/proc/{int(pid)}"],
+                           capture_output=True, timeout=20, creationflags=0x08000000 if os.name == "nt" else 0)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
 
 
 STATE_DIR = CONFIG_PATH.parent / "state"

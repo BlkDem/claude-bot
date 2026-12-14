@@ -7,6 +7,7 @@
   python cli.py start              start relay in background (hooks also do this)
   python cli.py autostart on|off   start relay at Windows logon (Startup folder shortcut)
   python cli.py home on|off [dir]  headless "home" Claude session answering when no session is live
+  python cli.py install-wsl [distro] | uninstall-wsl [distro]   bridge for Claude Code inside WSL
   python cli.py status | away on|off | send <text>
 """
 import json
@@ -63,9 +64,23 @@ def cmd_pair():
     sys.exit("Код не пришёл за 5 минут.")
 
 
-def hook_entry(event, timeout, matcher=None, listen=False):
-    h = {"type": "command", "command": sys.executable.replace("\\", "/"),
-         "args": [HOOK, "listen"] if listen else [HOOK], "timeout": timeout}
+def win_to_wsl(p):
+    p = str(p).replace("\\", "/")
+    return f"/mnt/{p[0].lower()}{p[2:]}"
+
+
+def hook_entry(event, timeout, matcher=None, listen=False, wsl=False):
+    if wsl:  # Claude in WSL runs the Windows Python through WSL interop (no network setup needed)
+        py = win_to_wsl(sys.executable)
+        if listen:  # shell form: pass the WSL Claude pid so the listener can tell when it's gone
+            h = {"type": "command", "timeout": timeout,
+                 "command": f'[ "$CLAUDE_CODE_SESSION_ATTENDED" = 0 ] || {py} {HOOK} listen '
+                            f'--wsl-ppid "${{CLAUDE_PID:-$PPID}}" --wsl-distro "$WSL_DISTRO_NAME"'}
+        else:
+            h = {"type": "command", "command": py, "args": [HOOK], "timeout": timeout}
+    else:
+        h = {"type": "command", "command": sys.executable.replace("\\", "/"),
+             "args": [HOOK, "listen"] if listen else [HOOK], "timeout": timeout}
     if listen:
         h["asyncRewake"] = True  # background; exit 2 wakes the idle session
     entry = {"hooks": [h]}
@@ -101,29 +116,36 @@ def strip_ours(s):
     return s
 
 
-def cmd_install():
-    cfg = load_config()
-    s = strip_ours(load_settings())
+def add_bridge(s, cfg, wsl=False):
+    """Merge our hooks + status line into a settings dict (Windows or WSL flavour)."""
+    s = strip_ours(s)
     hooks = s.setdefault("hooks", {})
     listen_timeout = int(cfg["listen_hours"]) * 3600
     wanted = {
-        "SessionStart": hook_entry("SessionStart", 15),
-        "SessionEnd": hook_entry("SessionEnd", 5),
-        "UserPromptSubmit": hook_entry("UserPromptSubmit", 10),
-        "PostToolUse": hook_entry("PostToolUse", 10, "*"),
-        "Notification": hook_entry("Notification", 15),
-        "PermissionRequest": hook_entry("PermissionRequest", int(cfg["permission_wait_minutes"]) * 60 + 60, "*"),
-        "Stop": hook_entry("Stop", 30),
+        "SessionStart": hook_entry("SessionStart", 15, wsl=wsl),
+        "SessionEnd": hook_entry("SessionEnd", 5, wsl=wsl),
+        "UserPromptSubmit": hook_entry("UserPromptSubmit", 10, wsl=wsl),
+        "PostToolUse": hook_entry("PostToolUse", 10, "*", wsl=wsl),
+        "Notification": hook_entry("Notification", 15, wsl=wsl),
+        "PermissionRequest": hook_entry("PermissionRequest", int(cfg["permission_wait_minutes"]) * 60 + 60,
+                                        "*", wsl=wsl),
+        "Stop": hook_entry("Stop", 30, wsl=wsl),
     }
     for ev, entry in wanted.items():
         hooks.setdefault(ev, []).append(entry)
     for ev in ("SessionStart", "Stop"):
-        hooks[ev].append(hook_entry(ev, listen_timeout, listen=True))
+        hooks[ev].append(hook_entry(ev, listen_timeout, listen=True, wsl=wsl))
     if not s.get("statusLine") or STATUSLINE in s["statusLine"].get("command", ""):
-        py = sys.executable.replace("\\", "/")
-        s["statusLine"] = {"type": "command", "command": f'"{py}" "{STATUSLINE}"', "padding": 0}
+        py = win_to_wsl(sys.executable) if wsl else '"' + sys.executable.replace("\\", "/") + '"'
+        s["statusLine"] = {"type": "command", "command": f'{py} "{STATUSLINE}"', "padding": 0}
     else:
-        print("У тебя своя statusLine — не трогаю; /usage покажет лимиты только из нашей.")
+        print("Там своя statusLine — не трогаю; /usage покажет лимиты только из нашей.")
+    return s
+
+
+def cmd_install():
+    cfg = load_config()
+    s = add_bridge(load_settings(), cfg)
     write_settings(s)
     print(f"Хуки и statusLine добавлены в {SETTINGS}")
     claude = shutil.which("claude")
@@ -139,6 +161,48 @@ def cmd_install():
     r = subprocess.run([claude, "mcp", "add", "-s", "user", MCP_NAME, "--", sys.executable,
                         str(ROOT / "mcp_server.py")], capture_output=True, text=True)
     print((r.stdout or r.stderr).strip())
+
+
+def wsl_run(distro, script, timeout=60):
+    r = subprocess.run(["wsl.exe", "-d", distro, "-e", "bash", "-lc", script], capture_output=True, timeout=timeout)
+    return r.returncode, r.stdout.decode("utf-8", "replace").strip(), r.stderr.decode("utf-8", "replace").strip()
+
+
+def wsl_distros():
+    r = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=30)
+    names = r.stdout.decode("utf-16-le", "replace").replace("\x00", "").split()
+    return [n for n in names if n and not n.startswith("docker-desktop")]
+
+
+def wsl_settings_path(distro):
+    _, home, _ = wsl_run(distro, 'echo "$HOME"')
+    return Path(f"\\\\wsl.localhost\\{distro}" + home.replace("/", "\\")) / ".claude" / "settings.json"
+
+
+def cmd_install_wsl(distro=None, remove=False):
+    distro = distro or (wsl_distros() or ["Debian"])[0]
+    path = wsl_settings_path(distro)
+    s = json.loads(path.read_text("utf-8")) if path.exists() else {}
+    if path.exists():
+        shutil.copy2(path, path.with_name(f"settings.json.bak-{int(time.time())}"))
+    if remove:
+        s = strip_ours(s)
+        env = s.get("env", {})
+        env.pop("WSLENV", None) if env.get("WSLENV") == "CLAUDE_PROJECT_DIR:TGBRIDGE_HOME" else None
+    else:
+        s = add_bridge(s, load_config(), wsl=True)
+        env = s.setdefault("env", {})
+        parts = [p for p in (env.get("WSLENV") or "").split(":") if p]
+        env["WSLENV"] = ":".join(parts + [v for v in ("CLAUDE_PROJECT_DIR", "TGBRIDGE_HOME") if v not in parts])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(s, indent=2, ensure_ascii=False) + "\n")
+    print(f"{'Убрал' if remove else 'Поставил'} хуки и statusLine в WSL ({distro}): {path}")
+    py, srv = win_to_wsl(sys.executable), str(ROOT / "mcp_server.py").replace("\\", "/")
+    script = f"claude mcp remove -s user {MCP_NAME} >/dev/null 2>&1; " + (
+        "true" if remove else f"claude mcp add -s user {MCP_NAME} -- {py} {srv}")
+    code, out, err = wsl_run(distro, script)
+    print(out or err or ("MCP: ok" if code == 0 else f"MCP: exit {code}"))
 
 
 def cmd_uninstall():
@@ -193,6 +257,18 @@ def cmd_home(on, folder=None):
         cfg["home_dir"] = str(Path(folder).resolve())
     if on and not cfg.get("claude_path"):
         cfg["claude_path"] = shutil.which("claude") or ""
+    if on:  # where "@project" may start a headless Claude: the home folder + ~/projects in each WSL distro
+        roots = [{"kind": "win", "path": cfg["home_dir"]}]
+        try:
+            for d in wsl_distros():
+                code, home, _ = wsl_run(d, 'test -d "$HOME/projects" && command -v claude >/dev/null && echo "$HOME"')
+                if code == 0 and home:
+                    roots.append({"kind": "wsl", "distro": d, "path": home + "/projects"})
+        except (OSError, subprocess.SubprocessError):
+            pass
+        cfg["project_roots"] = roots
+        print("Корни проектов: " + "; ".join(r["path"] + (f" (WSL {r['distro']})" if r["kind"] == "wsl" else "")
+                                            for r in roots))
     save_config(cfg)
     print(f"Домашняя сессия: {'включена' if on else 'выключена'}"
           + (f", папка {cfg['home_dir']}, permission-mode {cfg['home_permission_mode']}" if on else "")
@@ -214,6 +290,10 @@ def main():
         return cmd_uninstall()
     if cmd == "stop":
         return cmd_stop()
+    if cmd == "install-wsl":
+        return cmd_install_wsl(a[1] if len(a) > 1 else None)
+    if cmd == "uninstall-wsl":
+        return cmd_install_wsl(a[1] if len(a) > 1 else None, remove=True)
     if cmd == "home" and len(a) in (2, 3):
         return cmd_home(a[1] in ("on", "1", "true"), a[2] if len(a) == 3 else None)
     if cmd == "autostart" and len(a) == 2:

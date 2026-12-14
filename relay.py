@@ -32,7 +32,8 @@ from common import CONFIG_PATH, STATE_DIR, is_configured, load_config
 BOT_COMMANDS = [
     ("status", "сессии и режим"), ("usage", "лимиты и контекст"), ("model", "модель"),
     ("effort", "effort"), ("away", "я ушёл: всё в Telegram"), ("back", "я вернулся"),
-    ("use", "выбрать сессию"), ("home", "домашняя сессия"), ("new", "новый разговор с домашней"),
+    ("use", "выбрать сессию"), ("projects", "проекты"), ("home", "домашняя и headless-сессии"),
+    ("new", "новый разговор"),
     ("help", "справка"),
 ]
 
@@ -80,6 +81,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
+        self.version = 0
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
             CREATE TABLE IF NOT EXISTS outbound (msg_id INTEGER PRIMARY KEY, session TEXT,
@@ -107,6 +109,7 @@ class Store:
 
     def notify(self):
         with self.cond:
+            self.version += 1  # lets waiters that were busy see they missed a wake-up
             self.cond.notify_all()
 
     def wait_for(self, fn, timeout):
@@ -257,7 +260,7 @@ class Bridge:
             return False
         if self.waiters.get(session) or self.listener_live(session):
             return True
-        if session == home.HOME and self.home and self.home.running:
+        if self.home and self.home.running(session):
             return True
         seen = self.st.q("SELECT last_seen FROM sessions WHERE name=?", session)
         return bool(seen) and time.time() - seen[0]["last_seen"] < self.idle_after
@@ -308,13 +311,13 @@ class Bridge:
             if rows:
                 return rows[0]["session"], text
         m = re.match(r"^@([\w.\-]+)\s+(.+)$", text, re.S)
-        if m and (m.group(1) == home.HOME and self.home
-                  or self.st.q("SELECT 1 FROM sessions WHERE name=?", m.group(1))):
+        if m and (self.st.q("SELECT 1 FROM sessions WHERE name=?", m.group(1))
+                  or self.home and self.home.eligible(m.group(1))):
             return m.group(1), m.group(2)
         active = self.active_session()
-        if self.home and not self.is_live(active):
-            return home.HOME, text  # nobody around -> the home session answers
-        return active, text
+        if not self.home or self.is_live(active) or self.home.eligible(active):
+            return active, text  # continue the last conversation (a gone project revives headless)
+        return home.HOME, text  # nothing to continue -> the home session answers
 
     def handle_command(self, text):
         cmd, _, arg = text.partition(" ")
@@ -327,13 +330,19 @@ class Bridge:
                        "/model [имя] — модели сессий / сменить по умолчанию\n"
                        "/effort [уровень] — effort сессий / сменить по умолчанию\n"
                        "/use <сессия> — куда слать сообщения без reply\n"
-                       "/home — домашняя сессия, /new — начать с ней новый разговор\n\n"
+                       "/home — домашняя и headless-сессии, /new [проект] — начать разговор заново\n"
+                       "/projects — проекты, куда можно писать «@проект текст» (Windows и WSL)\n\n"
                        "Сообщение уходит: в сессию, на чьё сообщение ты ответил (reply); "
                        "или по префиксу «@сессия текст»; иначе в последнюю активную, а если она "
                        "не на связи — в домашнюю (headless Claude, работает без открытого VS Code).")
         elif cmd == "/new" and self.home:
-            self.home.reset()
-            self.reply("🏠 Домашняя сессия начнёт новый разговор со следующего сообщения.")
+            target = arg or home.HOME
+            self.home.reset(target)
+            self.reply(f"🆕 [{target}] начнёт новый разговор со следующего сообщения.")
+        elif cmd == "/projects" and self.home:
+            names = self.home.projects.names()
+            self.reply(f"📁 Проекты ({len(names)}), пиши «@имя текст»:\n" + ", ".join(names)
+                       if names else "Корни проектов не настроены (cli.py home on).")
         elif cmd == "/home" and self.home:
             self.reply(self.home.status())
         elif cmd == "/usage":
@@ -347,7 +356,7 @@ class Bridge:
         elif cmd == "/back":
             self.set_away(False)
         elif cmd == "/use":
-            if self.st.q("SELECT 1 FROM sessions WHERE name=?", arg):
+            if self.st.q("SELECT 1 FROM sessions WHERE name=?", arg) or self.home and self.home.eligible(arg):
                 self.st.set("active", arg)
                 self.reply(f"Активная сессия: {arg}")
             else:
@@ -386,12 +395,10 @@ class Bridge:
         self.st.notify()
         if self.waiters.get(session) or self.listener_live(session):
             return  # an ask or the idle listener takes it right away (👀)
-        if session == home.HOME and self.home:
-            if self.home.running:
-                self.react(msg["message_id"], "✍")  # read after its next tool call
-            return  # otherwise the home worker starts right away (👀)
         if self.is_live(session):
             self.react(msg["message_id"], "✍")  # will be read after the next tool call (then 👀)
+        elif self.home and self.home.eligible(session):
+            return  # a headless run starts right away (👀)
         else:
             self.reply(f"📥 [{session}] сейчас не на связи: прочитает, когда продолжит работу."
                        + ("\nЧтобы ответила домашняя сессия, пиши без reply или «@home текст»."

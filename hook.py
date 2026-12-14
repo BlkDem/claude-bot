@@ -21,7 +21,7 @@ import traceback
 import uuid
 
 from common import (ROOT, Relay, RelayError, ensure_relay, is_configured, load_config, pid_alive,
-                    read_state, session_name, write_state)
+                    read_state, session_name, write_state, wsl_pid_alive)
 
 ALLOW, DENY = "✅ Разрешить", "❌ Запретить"
 TG_NOTE = ("Ответ уйдёт пользователю в Telegram автоматически, когда закончишь ход: пиши кратко, "
@@ -136,16 +136,24 @@ HANDLERS = {
 # ---------------------------------------------------------------- async listener
 def listen(data, cfg, session):
     """Runs in the background (asyncRewake). Exit 2 + stderr wakes the idle session."""
-    if os.environ.get("TGBRIDGE_HOME"):
-        return 0  # headless home run (claude -p): the relay itself feeds it
+    if os.environ.get("TGBRIDGE_HOME") or os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0":
+        return 0  # claude -p (ours or yours): nobody to wake, and a running listener breaks -p
     if data.get("hook_event_name") == "SessionStart":
         ensure_relay(cfg)
     lid = uuid.uuid4().hex
-    parent = os.getppid()  # the Claude Code process; when it's gone, stop listening
+    parent = int(os.environ.get("CLAUDE_PID") or os.getppid())  # Claude Code; when it's gone, stop
+    argv = sys.argv[2:]
+    wsl = (dict(zip(argv[::2], argv[1::2])) if "--wsl-ppid" in argv else None)  # Claude runs in WSL
+
+    def claude_alive():
+        if wsl:
+            return wsl_pid_alive(wsl.get("--wsl-distro") or "Debian", wsl["--wsl-ppid"])
+        return pid_alive(parent)
+
     deadline = time.time() + int(cfg.get("listen_hours", 8)) * 3600 - 60
     start = True
     while time.time() < deadline:
-        if not pid_alive(parent):
+        if not claude_alive():
             return 0
         try:
             res = Relay(cfg).call("POST", "/listen", {"session": session, "listener_id": lid,
