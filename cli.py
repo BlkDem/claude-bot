@@ -6,6 +6,7 @@
   python cli.py uninstall          remove them
   python cli.py start              start relay in background (hooks also do this)
   python cli.py autostart on|off   start relay at Windows logon (Startup folder shortcut)
+  python cli.py home on|off [dir]  headless "home" Claude session answering when no session is live
   python cli.py status | away on|off | send <text>
 """
 import json
@@ -126,6 +127,10 @@ def cmd_install():
     write_settings(s)
     print(f"Хуки и statusLine добавлены в {SETTINGS}")
     claude = shutil.which("claude")
+    if claude:
+        cfg = load_config()
+        cfg["claude_path"] = claude
+        save_config(cfg)
     if not claude:
         print(f"Не нашёл `claude` в PATH. Выполни вручную:\n  claude mcp add -s user {MCP_NAME} -- "
               f"\"{sys.executable}\" \"{ROOT / 'mcp_server.py'}\"")
@@ -179,6 +184,21 @@ def cmd_autostart(on):
     print(f"Автозагрузка включена: {STARTUP_LNK}")
 
 
+def cmd_home(on, folder=None):
+    cfg = load_config()
+    cfg["home_enabled"] = on
+    if folder:
+        if not Path(folder).is_dir():
+            sys.exit(f"Нет такой папки: {folder}")
+        cfg["home_dir"] = str(Path(folder).resolve())
+    if on and not cfg.get("claude_path"):
+        cfg["claude_path"] = shutil.which("claude") or ""
+    save_config(cfg)
+    print(f"Домашняя сессия: {'включена' if on else 'выключена'}"
+          + (f", папка {cfg['home_dir']}, permission-mode {cfg['home_permission_mode']}" if on else "")
+          + ". Перезапусти relay: python cli.py stop && python cli.py start")
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -194,6 +214,8 @@ def main():
         return cmd_uninstall()
     if cmd == "stop":
         return cmd_stop()
+    if cmd == "home" and len(a) in (2, 3):
+        return cmd_home(a[1] in ("on", "1", "true"), a[2] if len(a) == 3 else None)
     if cmd == "autostart" and len(a) == 2:
         return cmd_autostart(a[1] in ("on", "1", "true"))
     cfg = load_config()

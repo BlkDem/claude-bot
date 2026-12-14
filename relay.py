@@ -8,7 +8,7 @@ REST (all require header  Authorization: Bearer <relay_token>):
   POST /inbox  {session, wait?}          -> {messages: [{text, ts}]}
   POST /away   {away, notify?}           -> {away}
 
-Telegram commands: /status /away /back /use <session> /help
+Telegram commands: /status /usage /model /effort /away /back /use <session> /home /new /help
 Routing of your messages: reply to a bot message -> its session; "@session text" -> that
 session; otherwise -> the session that wrote to you last.
 """
@@ -25,18 +25,21 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import home
 import info
 from common import CONFIG_PATH, STATE_DIR, is_configured, load_config
 
 BOT_COMMANDS = [
     ("status", "сессии и режим"), ("usage", "лимиты и контекст"), ("model", "модель"),
     ("effort", "effort"), ("away", "я ушёл: всё в Telegram"), ("back", "я вернулся"),
-    ("use", "выбрать сессию"), ("help", "справка"),
+    ("use", "выбрать сессию"), ("home", "домашняя сессия"), ("new", "новый разговор с домашней"),
+    ("help", "справка"),
 ]
 
 log = logging.getLogger("relay")
 MAX_LEN = 4000
 IDLE_AFTER = 120  # seconds without hook activity -> session counts as idle
+LISTENER_TTL = 45  # listener polls every 25 s; silent longer -> it's gone
 
 
 # ---------------------------------------------------------------- Telegram
@@ -127,7 +130,9 @@ class Bridge:
         self.tg = Telegram(cfg)
         self.st = Store(str(CONFIG_PATH.parent / "relay.db"))
         self.waiters = {}  # session -> number of /ask calls waiting for an answer
-        self.listeners = {}  # session -> id of the current idle listener (or None)
+        self.listeners = {}  # session -> {"id", "ts"} of the current idle listener
+        self.home = None      # HomeWorker (home.py), set in main()
+        self.idle_after = float(cfg.get("idle_after_seconds", IDLE_AFTER))
 
     # ---- helpers
     @property
@@ -224,20 +229,38 @@ class Bridge:
         """Idle-session listener (asyncRewake hook). Newest listener of a session wins."""
         with self.st.lock:
             if start:
-                self.listeners[session] = lid
+                self.listeners[session] = {"id": lid, "ts": time.time()}
+                self.st.touch(session)
                 self.st.notify()
-        self.st.touch(session)
+            elif (self.listeners.get(session) or {}).get("id") == lid:
+                self.listeners[session]["ts"] = time.time()  # heartbeat
 
         def check():
-            if self.listeners.get(session) != lid:
+            if (self.listeners.get(session) or {}).get("id") != lid:
                 return {"superseded": True}
             msgs = self._take_texts(session, mark=True)
             if msgs:
                 self.listeners[session] = None  # session wakes up and gets busy
+                self.st.touch(session)
                 return {"messages": msgs}
             return None
 
         return self.st.wait_for(check, wait) or {"messages": []}
+
+    def listener_live(self, session):
+        lst = self.listeners.get(session)
+        return bool(lst) and time.time() - lst["ts"] < LISTENER_TTL
+
+    def is_live(self, session):
+        """Will this session read a message soon? (listening, waiting, working)"""
+        if not session:
+            return False
+        if self.waiters.get(session) or self.listener_live(session):
+            return True
+        if session == home.HOME and self.home and self.home.running:
+            return True
+        seen = self.st.q("SELECT last_seen FROM sessions WHERE name=?", session)
+        return bool(seen) and time.time() - seen[0]["last_seen"] < self.idle_after
 
     def listen_cancel(self, session):
         with self.st.lock:
@@ -285,9 +308,13 @@ class Bridge:
             if rows:
                 return rows[0]["session"], text
         m = re.match(r"^@([\w.\-]+)\s+(.+)$", text, re.S)
-        if m and self.st.q("SELECT 1 FROM sessions WHERE name=?", m.group(1)):
+        if m and (m.group(1) == home.HOME and self.home
+                  or self.st.q("SELECT 1 FROM sessions WHERE name=?", m.group(1))):
             return m.group(1), m.group(2)
-        return self.active_session(), text
+        active = self.active_session()
+        if self.home and not self.is_live(active):
+            return home.HOME, text  # nobody around -> the home session answers
+        return active, text
 
     def handle_command(self, text):
         cmd, _, arg = text.partition(" ")
@@ -299,9 +326,16 @@ class Bridge:
                        "/status — сессии и режим\n/usage — лимиты 5 ч / неделя, контекст сессий\n"
                        "/model [имя] — модели сессий / сменить по умолчанию\n"
                        "/effort [уровень] — effort сессий / сменить по умолчанию\n"
-                       "/use <сессия> — куда слать сообщения без reply\n\n"
+                       "/use <сессия> — куда слать сообщения без reply\n"
+                       "/home — домашняя сессия, /new — начать с ней новый разговор\n\n"
                        "Сообщение уходит: в сессию, на чьё сообщение ты ответил (reply); "
-                       "или по префиксу «@сессия текст»; иначе в последнюю активную.")
+                       "или по префиксу «@сессия текст»; иначе в последнюю активную, а если она "
+                       "не на связи — в домашнюю (headless Claude, работает без открытого VS Code).")
+        elif cmd == "/new" and self.home:
+            self.home.reset()
+            self.reply("🏠 Домашняя сессия начнёт новый разговор со следующего сообщения.")
+        elif cmd == "/home" and self.home:
+            self.reply(self.home.status())
         elif cmd == "/usage":
             self.reply(info.usage_text(self.active_session()))
         elif cmd == "/model":
@@ -325,8 +359,11 @@ class Bridge:
                 pending = self.st.q("SELECT COUNT(*) c FROM inbound WHERE consumed=0 AND kind='text' "
                                     "AND session=?", s["name"])[0]["c"]
                 ago = int((time.time() - s["last_seen"]) / 60)
-                lines.append(f"{'▶' if s['name'] == active else '·'} {s['name']} — {ago} мин назад"
+                state = "на связи" if self.is_live(s["name"]) else f"не на связи, {ago} мин назад"
+                lines.append(f"{'▶' if s['name'] == active else '·'} {s['name']} — {state}"
                              + (f", непрочитано: {pending}" if pending else ""))
+            if self.home:
+                lines.append("\n" + self.home.status())
             self.reply("\n".join(lines))
         else:
             return False
@@ -347,15 +384,18 @@ class Bridge:
         self.st.q("INSERT INTO inbound(tg_msg_id, session, kind, text, reply_to, ts) VALUES(?,?,?,?,?,?)",
                   msg["message_id"], session, "text", text, reply_to, time.time())
         self.st.notify()
-        if self.waiters.get(session) or self.listeners.get(session):
+        if self.waiters.get(session) or self.listener_live(session):
             return  # an ask or the idle listener takes it right away (👀)
-        seen = self.st.q("SELECT last_seen FROM sessions WHERE name=?", session)
-        busy = seen and time.time() - seen[0]["last_seen"] < IDLE_AFTER
-        if busy:
+        if session == home.HOME and self.home:
+            if self.home.running:
+                self.react(msg["message_id"], "✍")  # read after its next tool call
+            return  # otherwise the home worker starts right away (👀)
+        if self.is_live(session):
             self.react(msg["message_id"], "✍")  # will be read after the next tool call (then 👀)
         else:
-            self.reply(f"📥 Передал в [{session}], но сессия сейчас не на связи (закрыта или стоит "
-                       "в диалоге в терминале). Прочитает, когда продолжит работу.")
+            self.reply(f"📥 [{session}] сейчас не на связи: прочитает, когда продолжит работу."
+                       + ("\nЧтобы ответила домашняя сессия, пиши без reply или «@home текст»."
+                          if self.home else ""))
 
     def on_callback(self, cq):
         msg = cq.get("message") or {}
@@ -495,6 +535,7 @@ def main():
     bridge = Bridge(cfg)
     server.RequestHandlerClass = make_handler(bridge, cfg["relay_token"])
     server.daemon_threads = True
+    bridge.home = home.start(bridge, cfg)
     threading.Thread(target=bridge.setup_bot, daemon=True).start()
     threading.Thread(target=bridge.poll_forever, daemon=True).start()
     log.info("relay listening on http://%s:%s", cfg["host"], cfg["port"])

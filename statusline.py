@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from common import STATE_DIR, write_state
+from common import STATE_DIR, session_name, write_state
 
 
 def main():
@@ -16,7 +16,7 @@ def main():
         data = {}
     ws = data.get("workspace") or {}
     base = ws.get("project_dir") or data.get("cwd")
-    session = Path(base).name if base else None
+    session = session_name(project_dir=base) if base else None
     if session:
         write_state(session, "status", data)
 

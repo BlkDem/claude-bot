@@ -21,6 +21,13 @@ DEFAULTS = {
     "proxy": "",                    # e.g. "http://127.0.0.1:1080" for Telegram API calls
     "permission_wait_minutes": 30,  # how long PermissionRequest waits for a button press
     "listen_hours": 8,              # how long an idle session keeps listening for Telegram messages
+    # "home" session: headless `claude -p` started by the relay when no live session is around
+    "home_enabled": False,          # `cli.py home on` turns it on
+    "home_dir": str(Path.home() / "projects"),
+    "home_permission_mode": "auto",
+    "home_model": "",               # empty = your default model
+    "home_timeout_minutes": 120,
+    "claude_path": "",              # filled by `cli.py install`
 }
 
 
@@ -39,9 +46,16 @@ def is_configured(cfg):
     return bool(cfg.get("bot_token") and cfg.get("chat_id") and cfg.get("relay_token"))
 
 
-def session_name(cwd=None):
-    """Session key shown in Telegram: the project folder name."""
-    base = os.environ.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
+def _norm(p):
+    return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
+
+
+def session_name(cwd=None, project_dir=None):
+    """Session key shown in Telegram: the project folder name ('home' for the home dir)."""
+    base = project_dir or os.environ.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
+    home = load_config().get("home_dir")
+    if home and _norm(base) == _norm(home):
+        return "home"
     return Path(base).name or "claude"
 
 
@@ -65,6 +79,28 @@ def read_state(session, kind):
         return json.loads((STATE_DIR / f"{session}.{kind}.json").read_text("utf-8"))
     except (OSError, ValueError):
         return {}
+
+
+def pid_alive(pid):
+    """True while process `pid` runs. (os.kill(pid, 0) would KILL it on Windows.)"""
+    if not pid or pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    try:
+        return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
 
 
 # localhost must never go through a system proxy

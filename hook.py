@@ -14,13 +14,14 @@ Never breaks Claude: any error -> logged to hook.log, exit 0 with no output.
 """
 import json
 import logging
+import os
 import sys
 import time
 import traceback
 import uuid
 
-from common import (ROOT, Relay, RelayError, ensure_relay, is_configured, load_config, read_state,
-                    session_name, write_state)
+from common import (ROOT, Relay, RelayError, ensure_relay, is_configured, load_config, pid_alive,
+                    read_state, session_name, write_state)
 
 ALLOW, DENY = "✅ Разрешить", "❌ Запретить"
 TG_NOTE = ("Ответ уйдёт пользователю в Telegram автоматически, когда закончишь ход: пиши кратко, "
@@ -135,12 +136,17 @@ HANDLERS = {
 # ---------------------------------------------------------------- async listener
 def listen(data, cfg, session):
     """Runs in the background (asyncRewake). Exit 2 + stderr wakes the idle session."""
+    if os.environ.get("TGBRIDGE_HOME"):
+        return 0  # headless home run (claude -p): the relay itself feeds it
     if data.get("hook_event_name") == "SessionStart":
         ensure_relay(cfg)
     lid = uuid.uuid4().hex
+    parent = os.getppid()  # the Claude Code process; when it's gone, stop listening
     deadline = time.time() + int(cfg.get("listen_hours", 8)) * 3600 - 60
     start = True
     while time.time() < deadline:
+        if not pid_alive(parent):
+            return 0
         try:
             res = Relay(cfg).call("POST", "/listen", {"session": session, "listener_id": lid,
                                                       "wait": 25, "start": start}, timeout=45)
