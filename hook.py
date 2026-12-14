@@ -91,13 +91,13 @@ def on_permission(data, cfg, session):
     relay = ensure_relay(cfg)
     if not relay:
         return None
-    h = relay.health()
-    if not (h and h.get("away")):
-        return None
+    st = relay.call("POST", "/turn_end", {"session": session, "peek": True})
+    if not (st.get("away") or st.get("reply_due")):
+        return None  # turn started in the terminal -> normal terminal dialog
     wait = int(cfg["permission_wait_minutes"]) * 60
     res = relay.ask(session, "🔐 Нужно разрешение:\n" + describe_tool(data.get("tool_name"), data.get("tool_input"))
                     + "\n\n(кнопка, или текст = запретить с этим комментарием)",
-                    buttons=[ALLOW, DENY], timeout=wait, cancel_on_back=True)
+                    buttons=[ALLOW, DENY], timeout=wait, cancel_on_back=bool(st.get("away")))
     ans = res.get("answer")
     if not ans:
         return None  # timeout / back at the laptop -> normal terminal dialog

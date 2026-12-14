@@ -244,11 +244,12 @@ class Bridge:
             self.listeners[session] = None
             self.st.notify()
 
-    def turn_end(self, session):
-        """Stop hook: should the turn's result go to Telegram?"""
+    def turn_end(self, session, peek=False):
+        """Is the current turn talking to Telegram? (Stop clears the flag, PermissionRequest peeks.)"""
         with self.st.lock:
             due = self.st.get(f"reply_due:{session}") == "1"
-            self.st.q("DELETE FROM kv WHERE k=?", f"reply_due:{session}")
+            if not peek:
+                self.st.q("DELETE FROM kv WHERE k=?", f"reply_due:{session}")
         return {"away": self.away, "reply_due": due}
 
     def set_away(self, away, notify=True):
@@ -294,7 +295,7 @@ class Bridge:
         arg = arg.strip()
         if cmd in ("/start", "/help"):
             self.reply("Пиши в любой момент: открытая сессия Claude проснётся и ответит здесь.\n\n"
-                       "Команды:\n/away — я ушёл: итоги всех задач и запросы разрешений сюда\n/back — я вернулся\n"
+                       "Команды:\n/away — задачи из терминала тоже шли сюда (итоги, разрешения)\n/back — выключить away\n"
                        "/status — сессии и режим\n/usage — лимиты 5 ч / неделя, контекст сессий\n"
                        "/model [имя] — модели сессий / сменить по умолчанию\n"
                        "/effort [уровень] — effort сессий / сменить по умолчанию\n"
@@ -454,7 +455,7 @@ def make_handler(bridge, token):
                     bridge.listen_cancel(body["session"])
                     return self._send(200, {"ok": True})
                 if method == "POST" and path == "/turn_end":
-                    return self._send(200, bridge.turn_end(body["session"]))
+                    return self._send(200, bridge.turn_end(body["session"], bool(body.get("peek"))))
                 if method == "POST" and path == "/away":
                     return self._send(200, {"away": bridge.set_away(body.get("away"),
                                                                     body.get("notify", True))})
