@@ -36,6 +36,7 @@ BOT_COMMANDS = [
 
 log = logging.getLogger("relay")
 MAX_LEN = 4000
+IDLE_AFTER = 120  # seconds without hook activity -> session counts as idle
 
 
 # ---------------------------------------------------------------- Telegram
@@ -125,6 +126,7 @@ class Bridge:
         self.chat_id = int(cfg["chat_id"])
         self.tg = Telegram(cfg)
         self.st = Store(str(CONFIG_PATH.parent / "relay.db"))
+        self.waiters = {}  # session -> number of /ask calls waiting for an answer
 
     # ---- helpers
     @property
@@ -180,7 +182,15 @@ class Bridge:
         with self.st.lock:
             after = 0 if include_pending else (self.st.q("SELECT COALESCE(MAX(id),0) m FROM inbound")[0]["m"])
         msg_id = self.send(session, text, buttons)
+        with self.st.lock:
+            self.waiters[session] = self.waiters.get(session, 0) + 1
+        try:
+            return self._wait_answer(session, msg_id, after, timeout, cancel_on_back)
+        finally:
+            with self.st.lock:
+                self.waiters[session] -= 1
 
+    def _wait_answer(self, session, msg_id, after, timeout, cancel_on_back):
         def check():
             if cancel_on_back and not self.away:
                 return {"cancelled": True}
@@ -301,6 +311,16 @@ class Bridge:
         self.st.q("INSERT INTO inbound(tg_msg_id, session, kind, text, reply_to, ts) VALUES(?,?,?,?,?,?)",
                   msg["message_id"], session, "text", text, reply_to, time.time())
         self.st.notify()
+        if self.waiters.get(session):
+            return  # a Stop/ask is waiting: it takes the message right away
+        seen = self.st.q("SELECT last_seen FROM sessions WHERE name=?", session)
+        idle = not seen or time.time() - seen[0]["last_seen"] > IDLE_AFTER
+        if idle:
+            self.reply(f"📥 Передал в [{session}], но сессия сейчас простаивает: Claude прочитает, "
+                       "когда снова начнёт работать.\nЧтобы переписываться отсюда, перед уходом от компа "
+                       "отправь /away: тогда после каждой задачи сессия ждёт ответа здесь.")
+        else:
+            self.react(msg["message_id"], "✍")  # busy: will be read after the next tool call (then 👀)
 
     def on_callback(self, cq):
         msg = cq.get("message") or {}
