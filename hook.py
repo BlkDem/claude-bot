@@ -11,9 +11,11 @@ Never breaks Claude: any error -> logged to hook.log, exit 0 with no output.
 import json
 import logging
 import sys
+import time
 import traceback
 
-from common import ROOT, Relay, ensure_relay, is_configured, load_config, session_name
+from common import (ROOT, Relay, ensure_relay, is_configured, load_config, read_state, session_name,
+                    write_state)
 
 STOP_BUTTON = "✋ Завершить"
 ALLOW, DENY = "✅ Разрешить", "❌ Запретить"
@@ -118,6 +120,17 @@ def on_stop(data, cfg, session):
                       "уйдёт ему в Telegram — пиши кратко): " + ans["text"]}
 
 
+def record_state(session, data):
+    """Keep model/effort/mode per session for /model, /effort, /usage (works without a status line)."""
+    prev = read_state(session, "hook")
+    snap = {k: prev.get(k) for k in ("model", "effort", "permission_mode") if prev.get(k)}
+    for k in ("model", "effort", "permission_mode"):
+        if data.get(k):
+            snap[k] = data[k]
+    if snap != {k: prev.get(k) for k in snap} or time.time() - prev.get("_ts", 0) > 300:
+        write_state(session, "hook", snap)
+
+
 HANDLERS = {
     "SessionStart": on_session_start,
     "UserPromptSubmit": on_user_prompt,
@@ -132,10 +145,12 @@ def main():
     try:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8") or "{}")
         cfg = load_config()
+        session = session_name(data.get("cwd"))
+        record_state(session, data)
         handler = HANDLERS.get(data.get("hook_event_name"))
         if not handler or not is_configured(cfg):
             return
-        out = handler(data, cfg, session_name(data.get("cwd")))
+        out = handler(data, cfg, session)
         if out:
             sys.stdout.write(json.dumps(out))  # ASCII-escaped: safe for any console encoding
             sys.stdout.flush()

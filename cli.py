@@ -19,6 +19,7 @@ from common import ROOT, Relay, ensure_relay, is_configured, load_config, save_c
 
 SETTINGS = Path.home() / ".claude" / "settings.json"
 HOOK = str(ROOT / "hook.py").replace("\\", "/")
+STATUSLINE = str(ROOT / "statusline.py").replace("\\", "/")
 MCP_NAME = "telegram-bridge"
 
 
@@ -90,6 +91,8 @@ def strip_ours(s):
             del hooks[ev]
     if not hooks:
         s.pop("hooks", None)
+    if STATUSLINE in (s.get("statusLine") or {}).get("command", ""):
+        s.pop("statusLine")
     return s
 
 
@@ -107,8 +110,13 @@ def cmd_install():
     }
     for ev, entry in wanted.items():
         hooks.setdefault(ev, []).append(entry)
+    if not s.get("statusLine") or STATUSLINE in s["statusLine"].get("command", ""):
+        py = sys.executable.replace("\\", "/")
+        s["statusLine"] = {"type": "command", "command": f'"{py}" "{STATUSLINE}"', "padding": 0}
+    else:
+        print("У тебя своя statusLine — не трогаю; /usage покажет лимиты только из нашей.")
     write_settings(s)
-    print(f"Хуки добавлены в {SETTINGS}")
+    print(f"Хуки и statusLine добавлены в {SETTINGS}")
     claude = shutil.which("claude")
     if not claude:
         print(f"Не нашёл `claude` в PATH. Выполни вручную:\n  claude mcp add -s user {MCP_NAME} -- "

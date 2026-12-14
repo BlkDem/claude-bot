@@ -25,7 +25,14 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from common import CONFIG_PATH, is_configured, load_config
+import info
+from common import CONFIG_PATH, STATE_DIR, is_configured, load_config
+
+BOT_COMMANDS = [
+    ("status", "сессии и режим"), ("usage", "лимиты и контекст"), ("model", "модель"),
+    ("effort", "effort"), ("away", "я ушёл: всё в Telegram"), ("back", "я вернулся"),
+    ("use", "выбрать сессию"), ("help", "справка"),
+]
 
 log = logging.getLogger("relay")
 MAX_LEN = 4000
@@ -204,10 +211,27 @@ class Bridge:
         changed = self.away != bool(away)
         self.st.set("away", "1" if away else "0")
         self.st.notify()
+        self.write_away_flag()
         if notify and changed:
             self.reply("🚶 Режим away включён: буду присылать итоги и запросы разрешений сюда."
                        if away else "🏠 Режим away выключен: снова работаем через терминал.")
         return self.away
+
+    def write_away_flag(self):
+        """state/away.flag exists while away — shown by the status line."""
+        flag = STATE_DIR / "away.flag"
+        try:
+            STATE_DIR.mkdir(exist_ok=True)
+            flag.touch() if self.away else flag.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def setup_bot(self):
+        self.write_away_flag()
+        try:
+            self.tg.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in BOT_COMMANDS])
+        except TgError as e:
+            log.warning("setMyCommands failed: %s", e)
 
     # ---- inbound
     def route(self, text, reply_to):
@@ -226,9 +250,18 @@ class Bridge:
         arg = arg.strip()
         if cmd in ("/start", "/help"):
             self.reply("Команды:\n/away — я ушёл, присылай итоги и запросы сюда\n/back — я вернулся\n"
-                       "/status — сессии и режим\n/use <сессия> — куда слать сообщения без reply\n\n"
+                       "/status — сессии и режим\n/usage — лимиты 5 ч / неделя, контекст сессий\n"
+                       "/model [имя] — модели сессий / сменить по умолчанию\n"
+                       "/effort [уровень] — effort сессий / сменить по умолчанию\n"
+                       "/use <сессия> — куда слать сообщения без reply\n\n"
                        "Сообщение уходит: в сессию, на чьё сообщение ты ответил (reply); "
                        "или по префиксу «@сессия текст»; иначе в последнюю активную.")
+        elif cmd == "/usage":
+            self.reply(info.usage_text(self.active_session()))
+        elif cmd == "/model":
+            self.reply(info.model_cmd(arg))
+        elif cmd == "/effort":
+            self.reply(info.effort_cmd(arg))
         elif cmd == "/away":
             self.set_away(True)
         elif cmd == "/back":
@@ -399,6 +432,7 @@ def main():
     bridge = Bridge(cfg)
     server.RequestHandlerClass = make_handler(bridge, cfg["relay_token"])
     server.daemon_threads = True
+    threading.Thread(target=bridge.setup_bot, daemon=True).start()
     threading.Thread(target=bridge.poll_forever, daemon=True).start()
     log.info("relay listening on http://%s:%s", cfg["host"], cfg["port"])
     server.serve_forever()

@@ -45,6 +45,28 @@ def session_name(cwd=None):
     return Path(base).name or "claude"
 
 
+STATE_DIR = CONFIG_PATH.parent / "state"
+
+
+def write_state(session, kind, data):
+    """Per-session snapshot: kind = 'status' (statusline JSON) or 'hook' (hook input bits)."""
+    try:
+        STATE_DIR.mkdir(exist_ok=True)
+        p = STATE_DIR / f"{session}.{kind}.json"
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(dict(data, _ts=time.time()), ensure_ascii=False), "utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def read_state(session, kind):
+    try:
+        return json.loads((STATE_DIR / f"{session}.{kind}.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 # localhost must never go through a system proxy
 _local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
