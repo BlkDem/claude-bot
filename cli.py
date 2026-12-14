@@ -62,9 +62,12 @@ def cmd_pair():
     sys.exit("Код не пришёл за 5 минут.")
 
 
-def hook_entry(event, timeout, matcher=None):
-    entry = {"hooks": [{"type": "command", "command": sys.executable.replace("\\", "/"),
-                        "args": [HOOK], "timeout": timeout}]}
+def hook_entry(event, timeout, matcher=None, listen=False):
+    h = {"type": "command", "command": sys.executable.replace("\\", "/"),
+         "args": [HOOK, "listen"] if listen else [HOOK], "timeout": timeout}
+    if listen:
+        h["asyncRewake"] = True  # background; exit 2 wakes the idle session
+    entry = {"hooks": [h]}
     if matcher is not None:
         entry["matcher"] = matcher
     return entry
@@ -101,16 +104,20 @@ def cmd_install():
     cfg = load_config()
     s = strip_ours(load_settings())
     hooks = s.setdefault("hooks", {})
+    listen_timeout = int(cfg["listen_hours"]) * 3600
     wanted = {
         "SessionStart": hook_entry("SessionStart", 15),
+        "SessionEnd": hook_entry("SessionEnd", 5),
         "UserPromptSubmit": hook_entry("UserPromptSubmit", 10),
         "PostToolUse": hook_entry("PostToolUse", 10, "*"),
         "Notification": hook_entry("Notification", 15),
         "PermissionRequest": hook_entry("PermissionRequest", int(cfg["permission_wait_minutes"]) * 60 + 60, "*"),
-        "Stop": hook_entry("Stop", int(cfg["stop_wait_minutes"]) * 60 + 60),
+        "Stop": hook_entry("Stop", 30),
     }
     for ev, entry in wanted.items():
         hooks.setdefault(ev, []).append(entry)
+    for ev in ("SessionStart", "Stop"):
+        hooks[ev].append(hook_entry(ev, listen_timeout, listen=True))
     if not s.get("statusLine") or STATUSLINE in s["statusLine"].get("command", ""):
         py = sys.executable.replace("\\", "/")
         s["statusLine"] = {"type": "command", "command": f'"{py}" "{STATUSLINE}"', "padding": 0}

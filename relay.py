@@ -127,6 +127,7 @@ class Bridge:
         self.tg = Telegram(cfg)
         self.st = Store(str(CONFIG_PATH.parent / "relay.db"))
         self.waiters = {}  # session -> number of /ask calls waiting for an answer
+        self.listeners = {}  # session -> id of the current idle listener (or None)
 
     # ---- helpers
     @property
@@ -174,8 +175,8 @@ class Bridge:
 
     def _consume(self, row):
         self.st.q("UPDATE inbound SET consumed=1 WHERE id=?", row["id"])
-        if row["kind"] == "text" and row["tg_msg_id"]:
-            self.react(row["tg_msg_id"])
+        if row["kind"] == "text" and row["tg_msg_id"]:  # network call: keep it out of the lock
+            threading.Thread(target=self.react, args=(row["tg_msg_id"],), daemon=True).start()
         return {"kind": row["kind"], "text": row["text"], "data": row["data"], "ts": row["ts"]}
 
     def ask(self, session, text, buttons=None, timeout=1800, include_pending=False, cancel_on_back=False):
@@ -207,15 +208,48 @@ class Bridge:
             return {"answer": None, "cancelled": True}
         return {"answer": res["answer"], "cancelled": False}
 
-    def inbox(self, session, wait=0):
+    def _take_texts(self, session, mark):
+        rows = self.st.q("SELECT * FROM inbound WHERE consumed=0 AND kind='text' AND session=? "
+                         "ORDER BY id", session)
+        msgs = [self._consume(r) for r in rows]
+        if msgs and mark:
+            self.st.set(f"reply_due:{session}", "1")  # this turn answers Telegram -> send result there
+        return msgs
+
+    def inbox(self, session, wait=0, mark=False):
+        self.st.touch(session)
+        return self.st.wait_for(lambda: self._take_texts(session, mark) or None, wait) or []
+
+    def listen(self, session, lid, wait, start=False):
+        """Idle-session listener (asyncRewake hook). Newest listener of a session wins."""
+        with self.st.lock:
+            if start:
+                self.listeners[session] = lid
+                self.st.notify()
         self.st.touch(session)
 
         def check():
-            rows = self.st.q("SELECT * FROM inbound WHERE consumed=0 AND kind='text' AND session=? "
-                             "ORDER BY id", session)
-            return [self._consume(r) for r in rows] or None
+            if self.listeners.get(session) != lid:
+                return {"superseded": True}
+            msgs = self._take_texts(session, mark=True)
+            if msgs:
+                self.listeners[session] = None  # session wakes up and gets busy
+                return {"messages": msgs}
+            return None
 
-        return self.st.wait_for(check, wait) or []
+        return self.st.wait_for(check, wait) or {"messages": []}
+
+    def listen_cancel(self, session):
+        with self.st.lock:
+            self.listeners[session] = None
+            self.st.notify()
+
+    def turn_end(self, session):
+        """Stop hook: should the turn's result go to Telegram?"""
+        with self.st.lock:
+            due = self.st.get(f"reply_due:{session}") == "1"
+            self.st.q("DELETE FROM kv WHERE k=?", f"reply_due:{session}")
+        return {"away": self.away, "reply_due": due}
 
     def set_away(self, away, notify=True):
         changed = self.away != bool(away)
@@ -223,8 +257,8 @@ class Bridge:
         self.st.notify()
         self.write_away_flag()
         if notify and changed:
-            self.reply("🚶 Режим away включён: буду присылать итоги и запросы разрешений сюда."
-                       if away else "🏠 Режим away выключен: снова работаем через терминал.")
+            self.reply("🚶 Away: итоги всех задач и запросы разрешений будут приходить сюда. /back — вернулся."
+                       if away else "🏠 Away выключен. Писать мне сюда можно и дальше: отвечу здесь же.")
         return self.away
 
     def write_away_flag(self):
@@ -259,7 +293,8 @@ class Bridge:
         cmd = cmd.split("@")[0].lower()
         arg = arg.strip()
         if cmd in ("/start", "/help"):
-            self.reply("Команды:\n/away — я ушёл, присылай итоги и запросы сюда\n/back — я вернулся\n"
+            self.reply("Пиши в любой момент: открытая сессия Claude проснётся и ответит здесь.\n\n"
+                       "Команды:\n/away — я ушёл: итоги всех задач и запросы разрешений сюда\n/back — я вернулся\n"
                        "/status — сессии и режим\n/usage — лимиты 5 ч / неделя, контекст сессий\n"
                        "/model [имя] — модели сессий / сменить по умолчанию\n"
                        "/effort [уровень] — effort сессий / сменить по умолчанию\n"
@@ -311,16 +346,15 @@ class Bridge:
         self.st.q("INSERT INTO inbound(tg_msg_id, session, kind, text, reply_to, ts) VALUES(?,?,?,?,?,?)",
                   msg["message_id"], session, "text", text, reply_to, time.time())
         self.st.notify()
-        if self.waiters.get(session):
-            return  # a Stop/ask is waiting: it takes the message right away
+        if self.waiters.get(session) or self.listeners.get(session):
+            return  # an ask or the idle listener takes it right away (👀)
         seen = self.st.q("SELECT last_seen FROM sessions WHERE name=?", session)
-        idle = not seen or time.time() - seen[0]["last_seen"] > IDLE_AFTER
-        if idle:
-            self.reply(f"📥 Передал в [{session}], но сессия сейчас простаивает: Claude прочитает, "
-                       "когда снова начнёт работать.\nЧтобы переписываться отсюда, перед уходом от компа "
-                       "отправь /away: тогда после каждой задачи сессия ждёт ответа здесь.")
+        busy = seen and time.time() - seen[0]["last_seen"] < IDLE_AFTER
+        if busy:
+            self.react(msg["message_id"], "✍")  # will be read after the next tool call (then 👀)
         else:
-            self.react(msg["message_id"], "✍")  # busy: will be read after the next tool call (then 👀)
+            self.reply(f"📥 Передал в [{session}], но сессия сейчас не на связи (закрыта или стоит "
+                       "в диалоге в терминале). Прочитает, когда продолжит работу.")
 
     def on_callback(self, cq):
         msg = cq.get("message") or {}
@@ -411,8 +445,16 @@ def make_handler(bridge, token):
                         float(body.get("timeout", 1800)), bool(body.get("include_pending")),
                         bool(body.get("cancel_on_back"))))
                 if method == "POST" and path == "/inbox":
-                    return self._send(200, {"messages": bridge.inbox(body["session"],
-                                                                     float(body.get("wait", 0)))})
+                    return self._send(200, {"messages": bridge.inbox(
+                        body["session"], float(body.get("wait", 0)), bool(body.get("mark")))})
+                if method == "POST" and path == "/listen":
+                    return self._send(200, bridge.listen(body["session"], body["listener_id"],
+                                                         float(body.get("wait", 25)), bool(body.get("start"))))
+                if method == "POST" and path == "/listen_cancel":
+                    bridge.listen_cancel(body["session"])
+                    return self._send(200, {"ok": True})
+                if method == "POST" and path == "/turn_end":
+                    return self._send(200, bridge.turn_end(body["session"]))
                 if method == "POST" and path == "/away":
                     return self._send(200, {"away": bridge.set_away(body.get("away"),
                                                                     body.get("notify", True))})

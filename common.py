@@ -19,8 +19,8 @@ DEFAULTS = {
     "port": 8787,
     "api_base": "https://api.telegram.org",
     "proxy": "",                    # e.g. "http://127.0.0.1:1080" for Telegram API calls
-    "stop_wait_minutes": 60,        # how long Stop hook waits for your reply in away mode
     "permission_wait_minutes": 30,  # how long PermissionRequest waits for a button press
+    "listen_hours": 8,              # how long an idle session keeps listening for Telegram messages
 }
 
 
@@ -109,8 +109,9 @@ class Relay:
             "include_pending": include_pending, "cancel_on_back": cancel_on_back,
         }, timeout=timeout + 30)
 
-    def inbox(self, session, wait=0):
-        return self.call("POST", "/inbox", {"session": session, "wait": wait}, timeout=wait + 10)["messages"]
+    def inbox(self, session, wait=0, mark=False):
+        return self.call("POST", "/inbox", {"session": session, "wait": wait, "mark": mark},
+                         timeout=wait + 10)["messages"]
 
     def set_away(self, away, notify=True):
         return self.call("POST", "/away", {"away": bool(away), "notify": notify})

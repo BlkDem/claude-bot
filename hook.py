@@ -2,23 +2,29 @@
 
 Never breaks Claude: any error -> logged to hook.log, exit 0 with no output.
   SessionStart      start relay if it's down
-  UserPromptSubmit  you typed in the terminal -> away mode off
-  PostToolUse       deliver your Telegram messages into Claude's context
+  UserPromptSubmit  you typed in the terminal -> stop the idle listener
+  PostToolUse       deliver your Telegram messages into Claude's context mid-turn
   Notification      (away) forward notices
   PermissionRequest (away) Allow/Deny buttons in Telegram
-  Stop              (away) send the result, wait for your reply, continue with it
+  Stop              send the result to Telegram if away, or if this turn answered a Telegram message
+  SessionEnd        stop the idle listener
+
+  `hook.py listen`  (SessionStart + Stop, asyncRewake) background listener: waits for your
+                    Telegram message while the session is idle and wakes Claude with it (exit 2).
 """
 import json
 import logging
 import sys
 import time
 import traceback
+import uuid
 
-from common import (ROOT, Relay, ensure_relay, is_configured, load_config, read_state, session_name,
-                    write_state)
+from common import (ROOT, Relay, RelayError, ensure_relay, is_configured, load_config, read_state,
+                    session_name, write_state)
 
-STOP_BUTTON = "✋ Завершить"
 ALLOW, DENY = "✅ Разрешить", "❌ Запретить"
+TG_NOTE = ("Ответ уйдёт пользователю в Telegram автоматически, когда закончишь ход: пиши кратко, "
+           "по делу, без лишнего форматирования.")
 
 
 def clip(text, n):
@@ -39,30 +45,37 @@ def describe_tool(name, inp):
     return f"{name}\n{clip(detail, 1500)}"
 
 
+def format_msgs(msgs):
+    return "\n".join(f"- {m['text']}" for m in msgs)
+
+
+# ---------------------------------------------------------------- sync hooks
 def on_session_start(data, cfg, session):
     ensure_relay(cfg)
 
 
 def on_user_prompt(data, cfg, session):
-    relay = Relay(cfg)
-    h = relay.health(timeout=1)
-    if h and h.get("away"):
-        relay.set_away(False)
+    try:
+        Relay(cfg).call("POST", "/listen_cancel", {"session": session}, timeout=2)
+    except RelayError:
+        pass
+
+
+def on_session_end(data, cfg, session):
+    on_user_prompt(data, cfg, session)
 
 
 def on_post_tool(data, cfg, session):
-    relay = Relay(cfg)
     try:
-        msgs = relay.inbox(session)
-    except Exception:
+        msgs = Relay(cfg).inbox(session, mark=True)
+    except RelayError:
         return None
     if not msgs:
         return None
-    text = "\n".join(f"- {m['text']}" for m in msgs)
     return {"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
-        "additionalContext": "📩 Пользователь написал тебе в Telegram во время работы "
-                             "(учти это; ответить можно инструментом tg_notify):\n" + text}}
+        "additionalContext": "📩 Пользователь написал тебе в Telegram во время работы (учти это). "
+                             + TG_NOTE + "\n" + format_msgs(msgs)}}
 
 
 def on_notification(data, cfg, session):
@@ -102,22 +115,50 @@ def on_stop(data, cfg, session):
     relay = ensure_relay(cfg)
     if not relay:
         return None
-    h = relay.health()
-    if not (h and h.get("away")):
-        return None
-    wait = int(cfg["stop_wait_minutes"]) * 60
-    res = relay.ask(session, "✅ Готово:\n\n" + clip(data.get("last_assistant_message") or "(без текста)", 3500)
-                    + "\n\nОтветь, чтобы продолжить работу.",
-                    buttons=[STOP_BUTTON], timeout=wait, include_pending=True, cancel_on_back=True)
-    ans = res.get("answer")
-    if res.get("timed_out"):
-        relay.send(session, f"💤 Ответа не было {cfg['stop_wait_minutes']} мин — сессия остановилась.")
-        return None
-    if not ans or ans["kind"] == "callback":
-        return None
-    return {"decision": "block",
-            "reason": "Пользователь ответил из Telegram (он не за компьютером, твой финальный ответ "
-                      "уйдёт ему в Telegram — пиши кратко): " + ans["text"]}
+    st = relay.call("POST", "/turn_end", {"session": session})
+    if st.get("away") or st.get("reply_due"):
+        relay.send(session, clip(data.get("last_assistant_message") or "✅ Готово (без текста).", 3800))
+    return None
+
+
+HANDLERS = {
+    "SessionStart": on_session_start,
+    "UserPromptSubmit": on_user_prompt,
+    "PostToolUse": on_post_tool,
+    "Notification": on_notification,
+    "PermissionRequest": on_permission,
+    "Stop": on_stop,
+    "SessionEnd": on_session_end,
+}
+
+
+# ---------------------------------------------------------------- async listener
+def listen(data, cfg, session):
+    """Runs in the background (asyncRewake). Exit 2 + stderr wakes the idle session."""
+    if data.get("hook_event_name") == "SessionStart":
+        ensure_relay(cfg)
+    lid = uuid.uuid4().hex
+    deadline = time.time() + int(cfg.get("listen_hours", 8)) * 3600 - 60
+    start = True
+    while time.time() < deadline:
+        try:
+            res = Relay(cfg).call("POST", "/listen", {"session": session, "listener_id": lid,
+                                                      "wait": 25, "start": start}, timeout=45)
+        except RelayError:
+            time.sleep(5)
+            ensure_relay(cfg)
+            start = True  # relay may have restarted and forgotten us
+            continue
+        start = False
+        if res.get("superseded"):
+            return 0
+        if res.get("messages"):
+            text = ("📩 Пользователь написал тебе из Telegram (он не у терминала). " + TG_NOTE + "\n"
+                    + format_msgs(res["messages"]))
+            sys.stderr.buffer.write(text.encode("utf-8"))
+            sys.stderr.flush()
+            return 2
+    return 0
 
 
 def record_state(session, data):
@@ -131,25 +172,17 @@ def record_state(session, data):
         write_state(session, "hook", snap)
 
 
-HANDLERS = {
-    "SessionStart": on_session_start,
-    "UserPromptSubmit": on_user_prompt,
-    "PostToolUse": on_post_tool,
-    "Notification": on_notification,
-    "PermissionRequest": on_permission,
-    "Stop": on_stop,
-}
-
-
 def main():
     try:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8") or "{}")
         cfg = load_config()
         session = session_name(data.get("cwd"))
+        if len(sys.argv) > 1 and sys.argv[1] == "listen":
+            return listen(data, cfg, session) if is_configured(cfg) else 0
         record_state(session, data)
         handler = HANDLERS.get(data.get("hook_event_name"))
         if not handler or not is_configured(cfg):
-            return
+            return 0
         out = handler(data, cfg, session)
         if out:
             sys.stdout.write(json.dumps(out))  # ASCII-escaped: safe for any console encoding
@@ -157,7 +190,8 @@ def main():
     except Exception:
         logging.basicConfig(filename=ROOT / "hook.log", level=logging.ERROR, encoding="utf-8")
         logging.error("hook failed:\n%s", traceback.format_exc())
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
