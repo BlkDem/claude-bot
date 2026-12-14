@@ -12,9 +12,10 @@ TOOLS = [
     {
         "name": "tg_notify",
         "description": (
-            "Send a short message to the user's Telegram. Use it during long or important tasks for "
-            "things the user would want to know while away from the computer: a milestone reached, "
-            "the task finished, a blocker, a failure, a result worth seeing. Do not spam routine steps."),
+            "Send a short message to the user's Telegram (their phone). The user wants ONLY important "
+            "things here: a long task is finished (with the result), a real blocker or failure that needs "
+            "them, or something they must know now. Never send progress updates, routine steps, or "
+            "'starting X' messages. When in doubt, don't send."),
         "inputSchema": {"type": "object", "properties": {
             "text": {"type": "string", "description": "Message text (plain text, concise)."}},
             "required": ["text"]},
