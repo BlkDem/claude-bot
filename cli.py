@@ -5,6 +5,7 @@
   python cli.py install            add hooks to ~/.claude/settings.json + register MCP server
   python cli.py uninstall          remove them
   python cli.py start              start relay in background (hooks also do this)
+  python cli.py autostart on|off   start relay at Windows logon (Startup folder shortcut)
   python cli.py status | away on|off | send <text>
 """
 import json
@@ -146,6 +147,31 @@ def cmd_stop():
         subprocess.run(["pkill", "-f", str(ROOT / "relay.py")])
 
 
+def startup_lnk():
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Startup')"],
+                       capture_output=True, text=True, check=True)
+    return Path(r.stdout.strip()) / "claude-telegram-relay.lnk"
+
+
+def cmd_autostart(on):
+    if sys.platform != "win32":
+        sys.exit("autostart реализован только для Windows")
+    STARTUP_LNK = startup_lnk()
+    if not on:
+        STARTUP_LNK.unlink(missing_ok=True)
+        print("Автозагрузка выключена.")
+        return
+    exe = Path(sys.executable).with_name("pythonw.exe")
+    exe = exe if exe.exists() else Path(sys.executable)
+    ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK);"
+          "$s.TargetPath=$env:EXE;$s.Arguments='\"'+$env:SCRIPT+'\"';$s.WorkingDirectory=$env:WD;"
+          "$s.WindowStyle=7;$s.Description='Claude Code Telegram relay';$s.Save()")
+    env = dict(__import__("os").environ, LNK=str(STARTUP_LNK), EXE=str(exe),
+               SCRIPT=str(ROOT / "relay.py"), WD=str(ROOT))
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, env=env)
+    print(f"Автозагрузка включена: {STARTUP_LNK}")
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -161,6 +187,8 @@ def main():
         return cmd_uninstall()
     if cmd == "stop":
         return cmd_stop()
+    if cmd == "autostart" and len(a) == 2:
+        return cmd_autostart(a[1] in ("on", "1", "true"))
     cfg = load_config()
     if not is_configured(cfg):
         sys.exit("Не настроено: init + pair.")

@@ -15,6 +15,7 @@ python cli.py install                     # хуки в ~/.claude/settings.json 
 ```
 
 Отдельно запускать relay не нужно: его поднимает хук SessionStart или первый вызов MCP-инструмента.
+Чтобы relay запускался при входе в Windows, выполни `python cli.py autostart on`: команда создаёт ярлык в папке «Автозагрузка». Выключить: `autostart off`.
 Остановить его можно командой `python cli.py stop`, проверить — `python cli.py status`.
 
 ## Как пользоваться
