@@ -1,0 +1,123 @@
+"""Shared config + tiny HTTP client for the local relay."""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = Path(os.environ.get("TGBRIDGE_CONFIG", ROOT / "config.json"))
+
+DEFAULTS = {
+    "bot_token": "",
+    "chat_id": None,
+    "relay_token": "",
+    "host": "127.0.0.1",
+    "port": 8787,
+    "api_base": "https://api.telegram.org",
+    "proxy": "",                    # e.g. "http://127.0.0.1:1080" for Telegram API calls
+    "stop_wait_minutes": 60,        # how long Stop hook waits for your reply in away mode
+    "permission_wait_minutes": 30,  # how long PermissionRequest waits for a button press
+}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if CONFIG_PATH.exists():
+        cfg.update(json.loads(CONFIG_PATH.read_text("utf-8")))
+    return cfg
+
+
+def save_config(cfg):
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), "utf-8")
+
+
+def is_configured(cfg):
+    return bool(cfg.get("bot_token") and cfg.get("chat_id") and cfg.get("relay_token"))
+
+
+def session_name(cwd=None):
+    """Session key shown in Telegram: the project folder name."""
+    base = os.environ.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
+    return Path(base).name or "claude"
+
+
+# localhost must never go through a system proxy
+_local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class RelayError(Exception):
+    pass
+
+
+class Relay:
+    def __init__(self, cfg=None):
+        self.cfg = cfg or load_config()
+        self.base = f"http://{self.cfg['host']}:{self.cfg['port']}"
+
+    def call(self, method, path, body=None, timeout=10):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            self.base + path, data=data, method=method,
+            headers={"Authorization": "Bearer " + self.cfg["relay_token"],
+                     "Content-Type": "application/json"})
+        try:
+            with _local_opener.open(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise RelayError(f"relay HTTP {e.code}: {e.read().decode('utf-8', 'replace')}")
+        except (urllib.error.URLError, OSError) as e:
+            raise RelayError(f"relay unreachable: {e}")
+
+    def health(self, timeout=1.5):
+        try:
+            return self.call("GET", "/health", timeout=timeout)
+        except RelayError:
+            return None
+
+    def send(self, session, text, buttons=None):
+        return self.call("POST", "/send", {"session": session, "text": text, "buttons": buttons})
+
+    def ask(self, session, text, buttons=None, timeout=1800, include_pending=False, cancel_on_back=False):
+        return self.call("POST", "/ask", {
+            "session": session, "text": text, "buttons": buttons, "timeout": timeout,
+            "include_pending": include_pending, "cancel_on_back": cancel_on_back,
+        }, timeout=timeout + 30)
+
+    def inbox(self, session, wait=0):
+        return self.call("POST", "/inbox", {"session": session, "wait": wait}, timeout=wait + 10)["messages"]
+
+    def set_away(self, away, notify=True):
+        return self.call("POST", "/away", {"away": bool(away), "notify": notify})
+
+
+def ensure_relay(cfg=None, wait=4.0):
+    """Start relay.py detached if it is not running. Returns a Relay or None."""
+    cfg = cfg or load_config()
+    if not is_configured(cfg):
+        return None
+    relay = Relay(cfg)
+    if relay.health():
+        return relay
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")
+    cmd = [str(pyw if pyw.exists() else exe), str(ROOT / "relay.py")]
+    kw = dict(cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, close_fds=True)
+    if os.name == "nt":
+        base = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_GROUP | NO_WINDOW
+        try:
+            subprocess.Popen(cmd, creationflags=base | 0x01000000, **kw)  # + BREAKAWAY_FROM_JOB
+        except OSError:
+            subprocess.Popen(cmd, creationflags=base, **kw)
+    else:
+        subprocess.Popen(cmd, start_new_session=True, **kw)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(0.25)
+        if relay.health(timeout=0.5):
+            return relay
+    return None

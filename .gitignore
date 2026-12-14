@@ -1,0 +1,4 @@
+config.json
+relay.db*
+*.log
+__pycache__/

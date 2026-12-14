@@ -1,0 +1,408 @@
+"""Local relay: Telegram long-polling <-> REST API on localhost.
+
+REST (all require header  Authorization: Bearer <relay_token>):
+  GET  /health                          -> {ok, away, sessions}
+  POST /send   {session, text, buttons?} -> {message_id}
+  POST /ask    {session, text, buttons?, timeout, include_pending?, cancel_on_back?}
+                                         -> {answer: {kind, text, data} | null, cancelled}
+  POST /inbox  {session, wait?}          -> {messages: [{text, ts}]}
+  POST /away   {away, notify?}           -> {away}
+
+Telegram commands: /status /away /back /use <session> /help
+Routing of your messages: reply to a bot message -> its session; "@session text" -> that
+session; otherwise -> the session that wrote to you last.
+"""
+import hmac
+import json
+import logging
+import logging.handlers
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from common import CONFIG_PATH, is_configured, load_config
+
+log = logging.getLogger("relay")
+MAX_LEN = 4000
+
+
+# ---------------------------------------------------------------- Telegram
+class TgError(Exception):
+    pass
+
+
+class Telegram:
+    def __init__(self, cfg):
+        self.base = f"{cfg['api_base'].rstrip('/')}/bot{cfg['bot_token']}/"
+        handlers = []
+        if cfg.get("proxy"):
+            handlers.append(urllib.request.ProxyHandler({"http": cfg["proxy"], "https": cfg["proxy"]}))
+        self.opener = urllib.request.build_opener(*handlers)
+
+    def call(self, method, _timeout=15, **params):
+        req = urllib.request.Request(self.base + method, data=json.dumps(params).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with self.opener.open(req, timeout=_timeout) as r:
+                res = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                res = json.loads(e.read().decode("utf-8"))
+            except Exception:
+                raise TgError(f"{method}: HTTP {e.code}")
+        except (urllib.error.URLError, OSError) as e:
+            raise TgError(f"{method}: {e}")
+        if not res.get("ok"):
+            raise TgError(f"{method}: {res.get('description')}")
+        return res["result"]
+
+
+# ---------------------------------------------------------------- Storage
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS outbound (msg_id INTEGER PRIMARY KEY, session TEXT,
+                                                 buttons TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS inbound (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_msg_id INTEGER, session TEXT, kind TEXT, text TEXT, data TEXT,
+                reply_to INTEGER, ts REAL, consumed INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS sessions (name TEXT PRIMARY KEY, last_seen REAL);
+        """)
+
+    def q(self, sql, *args):
+        with self.lock:
+            return self.db.execute(sql, args).fetchall()
+
+    def get(self, k, default=None):
+        rows = self.q("SELECT v FROM kv WHERE k=?", k)
+        return rows[0]["v"] if rows else default
+
+    def set(self, k, v):
+        self.q("INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, str(v))
+
+    def touch(self, session):
+        self.q("INSERT INTO sessions(name, last_seen) VALUES(?, ?) "
+               "ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen", session, time.time())
+
+    def notify(self):
+        with self.cond:
+            self.cond.notify_all()
+
+    def wait_for(self, fn, timeout):
+        deadline = time.time() + timeout
+        with self.cond:
+            while True:
+                r = fn()
+                if r is not None:
+                    return r
+                left = deadline - time.time()
+                if left <= 0:
+                    return None
+                self.cond.wait(min(left, 30))
+
+
+# ---------------------------------------------------------------- Relay core
+class Bridge:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.chat_id = int(cfg["chat_id"])
+        self.tg = Telegram(cfg)
+        self.st = Store(str(CONFIG_PATH.parent / "relay.db"))
+
+    # ---- helpers
+    @property
+    def away(self):
+        return self.st.get("away", "0") == "1"
+
+    def active_session(self):
+        return self.st.get("active")
+
+    def sessions(self):
+        return [dict(r) for r in self.st.q("SELECT name, last_seen FROM sessions ORDER BY last_seen DESC")]
+
+    def reply(self, text):
+        """Service message from the bot itself (not bound to a session)."""
+        try:
+            self.tg.call("sendMessage", chat_id=self.chat_id, text=text)
+        except TgError as e:
+            log.warning("reply failed: %s", e)
+
+    def react(self, tg_msg_id, emoji="👀"):
+        try:
+            self.tg.call("setMessageReaction", chat_id=self.chat_id, message_id=tg_msg_id,
+                         reaction=[{"type": "emoji", "emoji": emoji}])
+        except TgError as e:
+            log.debug("reaction failed: %s", e)
+
+    # ---- outbound
+    def send(self, session, text, buttons=None):
+        self.st.touch(session)
+        self.st.set("active", session)
+        full = f"[{session}] {text}".strip()
+        chunks = [full[i:i + MAX_LEN] for i in range(0, len(full), MAX_LEN)] or [full]
+        msg_id = None
+        for i, chunk in enumerate(chunks):
+            params = {"chat_id": self.chat_id, "text": chunk, "disable_web_page_preview": True}
+            last = i == len(chunks) - 1
+            if last and buttons:
+                params["reply_markup"] = {"inline_keyboard": [[
+                    {"text": b, "callback_data": f"b:{n}"} for n, b in enumerate(buttons)]]}
+            msg = self.tg.call("sendMessage", **params)
+            msg_id = msg["message_id"]
+            self.st.q("INSERT OR REPLACE INTO outbound(msg_id, session, buttons, ts) VALUES(?,?,?,?)",
+                      msg_id, session, json.dumps(buttons if last and buttons else None), time.time())
+        return msg_id
+
+    def _consume(self, row):
+        self.st.q("UPDATE inbound SET consumed=1 WHERE id=?", row["id"])
+        if row["kind"] == "text" and row["tg_msg_id"]:
+            self.react(row["tg_msg_id"])
+        return {"kind": row["kind"], "text": row["text"], "data": row["data"], "ts": row["ts"]}
+
+    def ask(self, session, text, buttons=None, timeout=1800, include_pending=False, cancel_on_back=False):
+        with self.st.lock:
+            after = 0 if include_pending else (self.st.q("SELECT COALESCE(MAX(id),0) m FROM inbound")[0]["m"])
+        msg_id = self.send(session, text, buttons)
+
+        def check():
+            if cancel_on_back and not self.away:
+                return {"cancelled": True}
+            rows = self.st.q(
+                "SELECT * FROM inbound WHERE consumed=0 AND ("
+                " (kind='callback' AND reply_to=?) OR (kind='text' AND session=? AND id>?)"
+                ") ORDER BY id LIMIT 1", msg_id, session, after)
+            return {"answer": self._consume(rows[0])} if rows else None
+
+        res = self.st.wait_for(check, timeout)
+        if res is None:
+            return {"answer": None, "cancelled": False, "timed_out": True}
+        if res.get("cancelled"):
+            return {"answer": None, "cancelled": True}
+        return {"answer": res["answer"], "cancelled": False}
+
+    def inbox(self, session, wait=0):
+        self.st.touch(session)
+
+        def check():
+            rows = self.st.q("SELECT * FROM inbound WHERE consumed=0 AND kind='text' AND session=? "
+                             "ORDER BY id", session)
+            return [self._consume(r) for r in rows] or None
+
+        return self.st.wait_for(check, wait) or []
+
+    def set_away(self, away, notify=True):
+        changed = self.away != bool(away)
+        self.st.set("away", "1" if away else "0")
+        self.st.notify()
+        if notify and changed:
+            self.reply("🚶 Режим away включён: буду присылать итоги и запросы разрешений сюда."
+                       if away else "🏠 Режим away выключен: снова работаем через терминал.")
+        return self.away
+
+    # ---- inbound
+    def route(self, text, reply_to):
+        if reply_to:
+            rows = self.st.q("SELECT session FROM outbound WHERE msg_id=?", reply_to)
+            if rows:
+                return rows[0]["session"], text
+        m = re.match(r"^@([\w.\-]+)\s+(.+)$", text, re.S)
+        if m and self.st.q("SELECT 1 FROM sessions WHERE name=?", m.group(1)):
+            return m.group(1), m.group(2)
+        return self.active_session(), text
+
+    def handle_command(self, text):
+        cmd, _, arg = text.partition(" ")
+        cmd = cmd.split("@")[0].lower()
+        arg = arg.strip()
+        if cmd in ("/start", "/help"):
+            self.reply("Команды:\n/away — я ушёл, присылай итоги и запросы сюда\n/back — я вернулся\n"
+                       "/status — сессии и режим\n/use <сессия> — куда слать сообщения без reply\n\n"
+                       "Сообщение уходит: в сессию, на чьё сообщение ты ответил (reply); "
+                       "или по префиксу «@сессия текст»; иначе в последнюю активную.")
+        elif cmd == "/away":
+            self.set_away(True)
+        elif cmd == "/back":
+            self.set_away(False)
+        elif cmd == "/use":
+            if self.st.q("SELECT 1 FROM sessions WHERE name=?", arg):
+                self.st.set("active", arg)
+                self.reply(f"Активная сессия: {arg}")
+            else:
+                self.reply(f"Нет сессии «{arg}». /status — список.")
+        elif cmd == "/status":
+            active = self.active_session()
+            lines = [f"Режим: {'away 🚶' if self.away else 'за компом 🏠'}", "Сессии:"]
+            for s in self.sessions()[:15]:
+                pending = self.st.q("SELECT COUNT(*) c FROM inbound WHERE consumed=0 AND kind='text' "
+                                    "AND session=?", s["name"])[0]["c"]
+                ago = int((time.time() - s["last_seen"]) / 60)
+                lines.append(f"{'▶' if s['name'] == active else '·'} {s['name']} — {ago} мин назад"
+                             + (f", непрочитано: {pending}" if pending else ""))
+            self.reply("\n".join(lines))
+        else:
+            return False
+        return True
+
+    def on_message(self, msg):
+        text = msg.get("text") or msg.get("caption") or ""
+        if not text:
+            self.reply("Пока понимаю только текст.")
+            return
+        if text.startswith("/") and self.handle_command(text):
+            return
+        reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+        session, text = self.route(text, reply_to)
+        if not session:
+            self.reply("Нет активных сессий Claude — некому передать.")
+            return
+        self.st.q("INSERT INTO inbound(tg_msg_id, session, kind, text, reply_to, ts) VALUES(?,?,?,?,?,?)",
+                  msg["message_id"], session, "text", text, reply_to, time.time())
+        self.st.notify()
+
+    def on_callback(self, cq):
+        msg = cq.get("message") or {}
+        msg_id = msg.get("message_id")
+        rows = self.st.q("SELECT session, buttons FROM outbound WHERE msg_id=?", msg_id)
+        idx = int(str(cq.get("data", "b:-1")).split(":")[1])
+        buttons = json.loads(rows[0]["buttons"] or "null") if rows else None
+        label = buttons[idx] if buttons and 0 <= idx < len(buttons) else "?"
+        try:
+            self.tg.call("answerCallbackQuery", callback_query_id=cq["id"], text=label)
+            self.tg.call("editMessageText", chat_id=self.chat_id, message_id=msg_id,
+                         text=(msg.get("text") or "")[:MAX_LEN - 50] + f"\n\n→ {label}")
+        except TgError as e:
+            log.debug("callback ui update failed: %s", e)
+        if rows:
+            self.st.q("INSERT INTO inbound(tg_msg_id, session, kind, text, data, reply_to, ts) "
+                      "VALUES(?,?,?,?,?,?,?)", None, rows[0]["session"], "callback", label, str(idx),
+                      msg_id, time.time())
+            self.st.notify()
+
+    def poll_forever(self):
+        offset = int(self.st.get("offset", "0"))
+        backoff = 1
+        while True:
+            try:
+                updates = self.tg.call("getUpdates", _timeout=40, offset=offset, timeout=25,
+                                       allowed_updates=["message", "callback_query"])
+                backoff = 1
+            except TgError as e:
+                log.warning("getUpdates failed: %s (retry in %ss)", e, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            for u in updates:
+                offset = u["update_id"] + 1
+                self.st.set("offset", offset)
+                try:
+                    if "message" in u:
+                        if u["message"]["chat"]["id"] == self.chat_id:
+                            self.on_message(u["message"])
+                        else:
+                            log.info("ignored message from chat %s", u["message"]["chat"]["id"])
+                    elif "callback_query" in u:
+                        if u["callback_query"]["from"]["id"] == self.chat_id:
+                            self.on_callback(u["callback_query"])
+                except Exception:
+                    log.exception("failed to handle update")
+
+
+# ---------------------------------------------------------------- HTTP API
+def make_handler(bridge, token):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            log.debug("http: " + fmt, *args)
+
+        def _send(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authed(self):
+            got = self.headers.get("Authorization", "")
+            return hmac.compare_digest(got.encode(), f"Bearer {token}".encode())
+
+        def _dispatch(self, method):
+            if not self._authed():
+                return self._send(401, {"error": "unauthorized"})
+            body = {}
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                try:
+                    body = json.loads(self.rfile.read(n).decode("utf-8"))
+                except ValueError:
+                    return self._send(400, {"error": "bad json"})
+            path = self.path.split("?")[0]
+            try:
+                if method == "GET" and path == "/health":
+                    return self._send(200, {"ok": True, "away": bridge.away, "sessions": bridge.sessions()})
+                if method == "POST" and path == "/send":
+                    return self._send(200, {"message_id": bridge.send(body["session"], body["text"],
+                                                                      body.get("buttons"))})
+                if method == "POST" and path == "/ask":
+                    return self._send(200, bridge.ask(
+                        body["session"], body["text"], body.get("buttons"),
+                        float(body.get("timeout", 1800)), bool(body.get("include_pending")),
+                        bool(body.get("cancel_on_back"))))
+                if method == "POST" and path == "/inbox":
+                    return self._send(200, {"messages": bridge.inbox(body["session"],
+                                                                     float(body.get("wait", 0)))})
+                if method == "POST" and path == "/away":
+                    return self._send(200, {"away": bridge.set_away(body.get("away"),
+                                                                    body.get("notify", True))})
+                return self._send(404, {"error": "not found"})
+            except KeyError as e:
+                return self._send(400, {"error": f"missing field {e}"})
+            except TgError as e:
+                return self._send(502, {"error": str(e)})
+            except Exception as e:
+                log.exception("handler error")
+                return self._send(500, {"error": str(e)})
+
+        def do_GET(self):
+            self._dispatch("GET")
+
+        def do_POST(self):
+            self._dispatch("POST")
+
+    return Handler
+
+
+def main():
+    cfg = load_config()
+    handler = logging.handlers.RotatingFileHandler(CONFIG_PATH.parent / "relay.log", maxBytes=1_000_000,
+                                                   backupCount=2, encoding="utf-8")
+    handlers = [handler] + ([logging.StreamHandler()] if sys.stderr else [])  # pythonw has no stderr
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if not is_configured(cfg):
+        log.error("not configured: run `python cli.py init` and `python cli.py pair`")
+        sys.exit(1)
+    try:
+        server = ThreadingHTTPServer((cfg["host"], int(cfg["port"])), None)
+    except OSError as e:
+        log.error("cannot bind %s:%s (%s) — relay already running?", cfg["host"], cfg["port"], e)
+        sys.exit(1)
+    bridge = Bridge(cfg)
+    server.RequestHandlerClass = make_handler(bridge, cfg["relay_token"])
+    server.daemon_threads = True
+    threading.Thread(target=bridge.poll_forever, daemon=True).start()
+    log.info("relay listening on http://%s:%s", cfg["host"], cfg["port"])
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
