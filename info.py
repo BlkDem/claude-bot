@@ -67,18 +67,69 @@ def bar(pct, width=10):
     return "▓" * filled + "░" * (width - filled)
 
 
+# ---------------------------------------------------------------- limits from Anthropic
+# The endpoint Claude Code's own /usage reads. Undocumented, so any failure just falls back to
+# the statusline snapshot. Only reads the stored access token; never refreshes it (that would
+# rotate Claude Code's credentials under it).
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CREDENTIALS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / ".credentials.json"
+_api_cache = {"ts": 0, "data": None}
+
+
+def _epoch(iso):
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def api_limits(max_age=60):
+    """rate_limits in the statusline's shape, fetched from Anthropic; None if unavailable."""
+    if time.time() - _api_cache["ts"] < max_age:
+        return _api_cache["data"]
+    data = None
+    try:
+        oauth = json.loads(CREDENTIALS.read_text("utf-8")).get("claudeAiOauth") or {}
+        token = oauth.get("accessToken")
+        if token and (oauth.get("expiresAt") or 0) / 1000 > time.time():
+            import urllib.request
+            req = urllib.request.Request(USAGE_URL, headers={
+                "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-code", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                raw = json.loads(r.read().decode("utf-8"))
+            data = {}
+            for key in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"):
+                w = raw.get(key)
+                if isinstance(w, dict) and w.get("utilization") is not None:
+                    data[key] = {"used_percentage": w.get("utilization_precise", w["utilization"]),
+                                 "resets_at": _epoch(w.get("resets_at"))}
+            data = data or None
+    except Exception:  # noqa: BLE001 - optional source, fall back silently
+        data = None
+    _api_cache.update(ts=time.time(), data=data)
+    return data
+
+
 # ---------------------------------------------------------------- /usage
-def usage_text(active=None):
+LIMIT_TITLES = (("five_hour", "5 часов"), ("seven_day", "Неделя"),
+                ("seven_day_opus", "Неделя, Opus"), ("seven_day_sonnet", "Неделя, Sonnet"))
+
+
+def usage_text(active=None, use_api=True):
     snaps = snapshots()
     lines = []
     limits_src = next(((s, v["status"]) for s, v in snaps.items()
                        if v.get("status", {}).get("rate_limits")), None)
+    fresh = api_limits() if use_api else None
+    if fresh:
+        limits_src = ("api", {"rate_limits": fresh, "_ts": time.time()})
     if limits_src:
         s, st = limits_src
         rl = st["rate_limits"]
         ago = int((time.time() - st["_ts"]) / 60)
-        lines.append(f"📊 Лимиты (данные {ago} мин назад):")
-        for key, title in (("five_hour", "5 часов"), ("seven_day", "Неделя")):
+        lines.append("📊 Лимиты (сейчас):" if s == "api" else f"📊 Лимиты (данные {ago} мин назад):")
+        for key, title in LIMIT_TITLES:
             w = rl.get(key)
             if w:
                 pct = w.get("used_percentage") or 0
@@ -88,8 +139,8 @@ def usage_text(active=None):
             lines.append(f"Бюджет: {bar(sp.get('used_percentage') or 0)} ${sp.get('used_usd', 0):.2f} "
                          f"из ${sp.get('limit_usd', 0):.0f} · {fmt_reset(sp.get('resets_at'))}")
     else:
-        lines.append("📊 Лимитов пока нет: Claude Code отдаёт их статусной строке после первого ответа "
-                     "модели (только для подписки Pro/Max/Ultra).")
+        lines.append("📊 Лимитов нет: Anthropic не ответил (или нет входа по подписке в ~/.claude), "
+                     "а статусная строка в терминале их ещё не присылала.")
     if snaps:
         lines.append("\nСессии:")
         for s, v in snaps.items():

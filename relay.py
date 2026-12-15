@@ -378,7 +378,7 @@ class Bridge:
         elif cmd == "/home" and self.home:
             self.reply(self.home.status())
         elif cmd == "/usage":
-            self.reply(info.usage_text(self.active_session()))
+            self.reply(info.usage_text(self.active_session(), self.cfg.get("usage_api", True)))
         elif cmd == "/model":
             self.reply(info.model_cmd(arg))
         elif cmd == "/effort":

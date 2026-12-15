@@ -32,6 +32,7 @@ DEFAULTS = {
     #   {"kind": "win", "path": "C:/Users/me/projects"}, {"kind": "wsl", "distro": "Debian", "path": "/home/me/projects"}
     "project_roots": [],
     "headless_max_parallel": 3,
+    "usage_api": True,
 }
 
 
