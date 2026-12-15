@@ -19,14 +19,17 @@ import logging.handlers
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import home
 import info
+import voice
 from common import CONFIG_PATH, STATE_DIR, is_configured, load_config
 
 BOT_COMMANDS = [
@@ -72,6 +75,17 @@ class Telegram:
         if not res.get("ok"):
             raise TgError(f"{method}: {res.get('description')}")
         return res["result"]
+
+    def download(self, file_id, dest):
+        """getFile + fetch the bytes (bot API limit: 20 MB)."""
+        path = self.call("getFile", file_id=file_id)["file_path"]
+        url = self.base.replace("/bot", "/file/bot", 1) + path
+        try:
+            with self.opener.open(url, timeout=60) as r, open(dest, "wb") as f:
+                f.write(r.read())
+        except (urllib.error.URLError, OSError) as e:
+            raise TgError(f"download: {e}")
+        return dest
 
 
 # ---------------------------------------------------------------- Storage
@@ -135,6 +149,7 @@ class Bridge:
         self.waiters = {}  # session -> number of /ask calls waiting for an answer
         self.listeners = {}  # session -> {"id", "ts"} of the current idle listener
         self.home = None      # HomeWorker (home.py), set in main()
+        self.voice = voice.Transcriber(cfg)
         self.idle_after = float(cfg.get("idle_after_seconds", IDLE_AFTER))
 
     # ---- helpers
@@ -378,10 +393,41 @@ class Bridge:
             return False
         return True
 
+    def on_voice(self, msg):
+        """Runs in its own thread: download, transcribe locally, then handle as a text message."""
+        media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
+        if not self.voice.available():
+            self.reply("🎤 Голосовые не настроены: python -m pip install --user faster-whisper \"av>=14,<16\"")
+            return
+        self.react(msg["message_id"], "✍")
+        dest = Path(tempfile.gettempdir()) / f"tg_voice_{msg['message_id']}"
+        try:
+            self.tg.download(media["file_id"], dest)
+            text = self.voice.transcribe(dest)
+        except Exception as e:
+            log.exception("voice failed")
+            self.reply(f"🎤 Не смог распознать голосовое: {e}")
+            return
+        finally:
+            dest.unlink(missing_ok=True)
+        if not text:
+            self.reply("🎤 Не расслышал ни слова.")
+            return
+        try:
+            self.tg.call("sendMessage", chat_id=self.chat_id, text=f"🎤 {text}",
+                         reply_parameters={"message_id": msg["message_id"]})
+        except TgError as e:
+            log.debug("voice echo failed: %s", e)
+        self.on_message(dict(msg, text=f"{text}\n\n(голосовое, распознано автоматически — возможны ошибки)",
+                             voice=None, audio=None, video_note=None))
+
     def on_message(self, msg):
+        if not msg.get("text") and (msg.get("voice") or msg.get("audio") or msg.get("video_note")):
+            threading.Thread(target=self.on_voice, args=(msg,), daemon=True).start()
+            return
         text = msg.get("text") or msg.get("caption") or ""
         if not text:
-            self.reply("Пока понимаю только текст.")
+            self.reply("Пока понимаю текст и голосовые.")
             return
         if text.startswith("/") and self.handle_command(text):
             return

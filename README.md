@@ -44,6 +44,18 @@ python cli.py install                     # хуки в ~/.claude/settings.json 
   `/projects` показывает список, `/home` — что сейчас работает.
 - Режим разрешений задаёт `home_permission_mode` (по умолчанию `auto`). Запросы разрешений приходят кнопками в Telegram.
 
+## Голосовые
+
+Голосовые сообщения, аудио и кружки распознаются локально через Whisper (`faster-whisper`, CPU), голос никуда не уходит.
+Бот отвечает «🎤 распознанный текст» на твоё голосовое, а дальше текст идёт как обычное сообщение.
+
+```powershell
+python -m pip install --user faster-whisper "av>=14,<16"   # av 16+ несовместим с faster-whisper 1.2
+```
+
+Модель задаёт `voice_model` (по умолчанию `small`: 15 с речи распознаются примерно за 3 с на Ryzen 7840HS).
+Она загружается при первом голосовом и выгружается через `voice_idle_minutes` (15) простоя. Язык задаёт `voice_language` (`ru`).
+
 ## WSL
 
 `python cli.py install-wsl [дистрибутив]` ставит хуки, statusLine и MCP в `~/.claude` внутри WSL. Хуки вызывают
