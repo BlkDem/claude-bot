@@ -17,6 +17,7 @@ import json
 import logging
 import logging.handlers
 import re
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -43,6 +44,18 @@ BOT_COMMANDS = [
 log = logging.getLogger("relay")
 MAX_LEN = 4000
 IDLE_AFTER = 120  # seconds without hook activity -> session counts as idle
+TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                    ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "i", "k", "l", "m", "n", "o", "p", "r",
+                     "s", "t", "u", "f", "h", "c", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"]))
+SPOKEN_FILLER = {"проект", "проекта", "проекту", "проекте", "проектом", "в", "во", "по", "для", "на", "про",
+                 "project", "слушай", "привет", "смотри", "так", "ну", "а"}
+
+
+def norm_name(s):
+    """'А410' / 'a-410' / 'A410' -> 'a410': compare spoken/typed names with session names."""
+    return re.sub(r"[^a-z0-9]", "", "".join(TRANSLIT.get(ch, ch) for ch in s.lower()))
+
+
 LISTENER_TTL = 45  # listener polls every 25 s; silent longer -> it's gone
 
 
@@ -371,11 +384,7 @@ class Bridge:
         elif cmd == "/back":
             self.set_away(False)
         elif cmd == "/use":
-            if self.st.q("SELECT 1 FROM sessions WHERE name=?", arg) or self.home and self.home.eligible(arg):
-                self.st.set("active", arg)
-                self.reply(f"Активная сессия: {arg}")
-            else:
-                self.reply(f"Нет сессии «{arg}». /status — список.")
+            self.switch_to(arg)
         elif cmd == "/status":
             active = self.active_session()
             lines = [f"Режим: {'away 🚶' if self.away else 'за компом 🏠'}", "Сессии:"]
@@ -418,8 +427,37 @@ class Bridge:
                          reply_parameters={"message_id": msg["message_id"]})
         except TgError as e:
             log.debug("voice echo failed: %s", e)
-        self.on_message(dict(msg, text=f"{text}\n\n(голосовое, распознано автоматически — возможны ошибки)",
-                             voice=None, audio=None, video_note=None))
+        note = "\n\n(голосовое, распознано автоматически — возможны ошибки)"
+        target = None if msg.get("reply_to_message") else self.spoken_target(text)
+        routed = f"@{target} {text}{note}" if target else text + note
+        self.on_message(dict(msg, text=routed, voice=None, audio=None, video_note=None))
+
+    def known(self, name):
+        return bool(name) and (bool(self.st.q("SELECT 1 FROM sessions WHERE name=?", name))
+                               or bool(self.home and self.home.eligible(name)))
+
+    def switch_to(self, name):
+        if self.known(name):
+            self.st.set("active", name)
+            self.reply(f"▶ Теперь пишу в [{name}]. Сообщения без адреса пойдут туда.")
+        else:
+            self.reply(f"Не знаю «{name}». /status — сессии, /projects — проекты.")
+
+    def spoken_target(self, text):
+        """Project named at the start of a voice message: 'Проект A410, …', 'а410 …' -> 'a410'."""
+        names = {s["name"] for s in self.sessions()}
+        if self.home:
+            names |= set(self.home.projects.names()) | {home.HOME}
+        index = {norm_name(n): n for n in names if norm_name(n)}
+        words = re.findall(r"\w+", text.lower())[:8]
+        i = 0
+        while i < len(words) and words[i] in SPOKEN_FILLER:
+            i += 1
+        for size in (3, 2, 1):
+            key = norm_name("".join(words[i:i + size]))
+            if len(words) >= i + size and key in index:
+                return index[key]
+        return None
 
     def on_message(self, msg):
         if not msg.get("text") and (msg.get("voice") or msg.get("audio") or msg.get("video_note")):
@@ -430,6 +468,10 @@ class Bridge:
             self.reply("Пока понимаю текст и голосовые.")
             return
         if text.startswith("/") and self.handle_command(text):
+            return
+        m = re.match(r"^@([\w.\-]+)\s*$", text)
+        if m:  # "@a410" alone: switch the conversation there
+            self.switch_to(m.group(1))
             return
         reply_to = (msg.get("reply_to_message") or {}).get("message_id")
         session, text = self.route(text, reply_to)
@@ -499,6 +541,23 @@ class Bridge:
 
 
 # ---------------------------------------------------------------- HTTP API
+DISCONNECTS = (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)
+
+
+class Server(ThreadingHTTPServer):
+    """Owns the port exclusively (the port is the 'one relay' lock) and ignores client disconnects."""
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], DISCONNECTS):
+            return  # a hook/listener went away before we answered: nothing to do
+        super().handle_error(request, client_address)
 def make_handler(bridge, token):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -557,6 +616,8 @@ def make_handler(bridge, token):
                 return self._send(400, {"error": f"missing field {e}"})
             except TgError as e:
                 return self._send(502, {"error": str(e)})
+            except DISCONNECTS:
+                return  # client went away (hook timeout, Claude exited)
             except Exception as e:
                 log.exception("handler error")
                 return self._send(500, {"error": str(e)})
@@ -581,7 +642,7 @@ def main():
         log.error("not configured: run `python cli.py init` and `python cli.py pair`")
         sys.exit(1)
     try:
-        server = ThreadingHTTPServer((cfg["host"], int(cfg["port"])), None)
+        server = Server((cfg["host"], int(cfg["port"])), None)
     except OSError as e:
         log.error("cannot bind %s:%s (%s) — relay already running?", cfg["host"], cfg["port"], e)
         sys.exit(1)

@@ -187,8 +187,10 @@ class Headless:
             fake = self.cfg.get("wsl_claude_cmd")  # tests: run something else instead of wsl.exe
             if fake:
                 return list(fake) + common, None
-            return (["wsl.exe", "-d", target["distro"], "--cd", target["dir"], "--",
-                     "bash", "-lc", 'exec claude "$@"', "claude"] + common, None)
+            # -e: no shell between wsl.exe and bash (with `--` a shell re-parses and eats the quotes);
+            # cd inside bash: fails loudly instead of silently running in "/"
+            return (["wsl.exe", "-d", target["distro"], "-e", "bash", "-lc",
+                     'cd -- "$0" || exit 97; exec claude "$@"', target["dir"]] + common, None)
         return self._claude() + common, target["dir"]
 
     def _exec(self, session, target, prompt, resume):
