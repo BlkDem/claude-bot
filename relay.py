@@ -327,10 +327,14 @@ class Bridge:
 
     def setup_bot(self):
         self.write_away_flag()
-        try:
-            self.tg.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in BOT_COMMANDS])
-        except TgError as e:
-            log.warning("setMyCommands failed: %s", e)
+        commands = [{"command": c, "description": d} for c, d in BOT_COMMANDS]
+        # A private-chats list (e.g. left by another bot framework on this token) overrides the
+        # default one in private chats, so set ours in both scopes.
+        for scope in ({"type": "default"}, {"type": "all_private_chats"}):
+            try:
+                self.tg.call("setMyCommands", commands=commands, scope=scope)
+            except TgError as e:
+                log.warning("setMyCommands (%s) failed: %s", scope["type"], e)
 
     # ---- inbound
     def route(self, text, reply_to):
